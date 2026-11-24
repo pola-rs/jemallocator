@@ -168,6 +168,11 @@ jemalloc_postfork_child(void) {
 	witness_postfork_child(tsd_witness_tsdp_get(tsd));
 	/* Release all mutexes, now that fork() has completed. */
 	stats_postfork_child(tsd_tsdn(tsd));
+	/*
+	 * Purges running at the fork have no thread left here to release the
+	 * dirty pages they still count.
+	 */
+	size_t ndirty = 0;
 	for (i = 0, narenas = narenas_total_get(); i < narenas; i++) {
 		arena_t *arena;
 
@@ -176,8 +181,11 @@ jemalloc_postfork_child(void) {
 			    tcache_postfork_arena_descriptor(
 			        tsd_tsdn(tsd), arena);
 			arena_postfork_child(tsd_tsdn(tsd), arena, desc);
+			ndirty += ecache_npages_get(
+			    &arena->pa_shard.pac.ecache_dirty);
 		}
 	}
+	eset_dirty_npages_global_set(ndirty);
 	prof_postfork_child(tsd_tsdn(tsd));
 	if (have_background_thread) {
 		background_thread_postfork_child(tsd_tsdn(tsd));

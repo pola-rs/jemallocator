@@ -404,6 +404,7 @@ CTL_PROTO(experimental_utilization_batch_query)
 CTL_PROTO(experimental_prof_recent_alloc_max)
 CTL_PROTO(experimental_prof_recent_alloc_dump)
 CTL_PROTO(experimental_arenas_create_ext)
+CTL_PROTO(experimental_active_dirty_purge_threshold)
 
 #define MUTEX_STATS_CTL_PROTO_GEN(n)                                           \
 	CTL_PROTO(stats_##n##_num_ops)                                         \
@@ -948,7 +949,9 @@ static const ctl_named_node_t experimental_node[] = {
     {NAME("hooks"), CHILD(named, experimental_hooks)},
     {NAME("utilization"), CHILD(named, experimental_utilization)},
     {NAME("arenas_create_ext"), CTL(experimental_arenas_create_ext)},
-    {NAME("prof_recent"), CHILD(named, experimental_prof_recent)}};
+    {NAME("prof_recent"), CHILD(named, experimental_prof_recent)},
+    {NAME("active_dirty_purge_threshold"),
+        CTL(experimental_active_dirty_purge_threshold)}};
 
 static const ctl_named_node_t root_node[] = {{NAME("version"), CTL(version)},
     {NAME("epoch"), CTL(epoch)},
@@ -3525,6 +3528,29 @@ prof_log_stop_ctl(tsd_t *tsd, const size_t *mib, size_t miblen, void *oldp,
 	}
 
 	return 0;
+}
+
+static int
+experimental_active_dirty_purge_threshold_ctl(tsd_t *tsd,
+    const size_t *mib, size_t miblen, void *oldp, size_t *oldlenp,
+    void *newp, size_t newlen) {
+	int ret = 0;
+	if (oldp != NULL) {
+		size_t threshold = pac_active_dirty_purge_threshold_get();
+		ret = ctl_read(oldp, oldlenp, &threshold, sizeof(threshold));
+	}
+	if (ret == 0 && newp != NULL) {
+		size_t threshold = 0;
+		ret = ctl_write(&threshold, sizeof(threshold), newp, newlen);
+		/* The active and dirty bytes don't count guarded extents right. */
+		if (ret == 0 && threshold != 0 && san_guard_enabled()) {
+			ret = EINVAL;
+		}
+		if (ret == 0) {
+			pac_active_dirty_purge_threshold_set(threshold);
+		}
+	}
+	return ret;
 }
 
 static int

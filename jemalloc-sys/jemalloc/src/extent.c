@@ -1008,10 +1008,12 @@ extent_try_coalesce_large(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks,
 
 /* Purge a single extent to retained / unmapped directly. */
 static void
-extent_maximally_purge(
-    tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, edata_t *edata) {
+extent_maximally_purge(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks,
+    edata_t *edata, size_t ndirty_merged) {
 	size_t extent_size = edata_size_get(edata);
 	extent_dalloc_wrapper(tsdn, pac, ehooks, edata);
+	eset_dirty_npages_global_sub(ndirty_merged);
+	pac_active_dirty_sub(extent_size);
 	if (config_stats) {
 		/* Update stats accordingly. */
 		LOCKEDINT_MTX_LOCK(tsdn, *pac->stats_mtx);
@@ -1076,6 +1078,7 @@ extent_record(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, ecache_t *ecache,
 		unsigned lg_max_coalesce = (unsigned)
 		    opt_lg_extent_max_active_fit;
 		size_t edata_size = edata_size_get(edata);
+		size_t freed_size = edata_size;
 		size_t max_size = (SC_LARGE_MAXCLASS >> lg_max_coalesce)
 		        > edata_size
 		    ? (edata_size << lg_max_coalesce)
@@ -1092,9 +1095,17 @@ extent_record(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, ecache_t *ecache,
 		        &pac->oversize_threshold, ATOMIC_RELAXED)
 		    && !background_thread_enabled()
 		    && extent_may_force_decay(pac)) {
-			/* Shortcut to purge the oversize extent eagerly. */
+			/*
+			 * Shortcut to purge the oversize extent eagerly. Its
+			 * merged dirty neighbours stay in the global dirty
+			 * count until they are released.
+			 */
+			size_t ndirty_merged = (edata_size_get(edata)
+			    - freed_size) >> LG_PAGE;
+			eset_dirty_npages_global_add(ndirty_merged);
 			malloc_mutex_unlock(tsdn, &ecache->mtx);
-			extent_maximally_purge(tsdn, pac, ehooks, edata);
+			extent_maximally_purge(
+			    tsdn, pac, ehooks, edata, ndirty_merged);
 			return;
 		}
 	}

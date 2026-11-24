@@ -305,6 +305,21 @@ pac_decay_immediately(pac_t *pac) {
 
 void pac_destroy(tsdn_t *tsdn, pac_t *pac);
 
+/*
+ * Subtracts size from the bytes of active and dirty pages in all arenas, the
+ * memory the page allocator holds. These grow just before pages are taken from
+ * the retained ranges, the OS or the muzzy pages, and shrink once dirty pages
+ * are purged.
+ */
+void pac_active_dirty_sub(size_t size);
+
+/*
+ * Before an allocation would take the active and dirty bytes above the
+ * threshold, dirty pages are purged first. 0 means none.
+ */
+size_t pac_active_dirty_purge_threshold_get(void);
+void   pac_active_dirty_purge_threshold_set(size_t threshold);
+
 void pac_sec_flush(tsdn_t *tsdn, pac_t *pac);
 
 #endif /* JEMALLOC_INTERNAL_PAC_H */

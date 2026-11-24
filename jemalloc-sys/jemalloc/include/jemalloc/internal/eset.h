@@ -60,6 +60,15 @@ struct eset_s {
 
 void eset_init(eset_t *eset, extent_state_t state);
 
+/*
+ * The number of pages in the dirty esets of all arenas, plus the dirty pages
+ * that purges took out of them but did not release yet.
+ */
+size_t eset_dirty_npages_global_get(void);
+void   eset_dirty_npages_global_add(size_t npages);
+void   eset_dirty_npages_global_sub(size_t npages);
+void   eset_dirty_npages_global_set(size_t npages);
+
 size_t eset_npages_get(const eset_t *eset);
 /* Get the number of extents in the given page size index. */
 size_t eset_nextents_get(const eset_t *eset, pszind_t ind);

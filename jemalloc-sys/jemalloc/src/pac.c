@@ -7,6 +7,7 @@
 #include "jemalloc/internal/extent.h"
 #include "jemalloc/internal/pac.h"
 #include "jemalloc/internal/san.h"
+#include "jemalloc/internal/spin.h"
 #include "jemalloc/internal/witness.h"
 
 static inline uint8_t
@@ -152,6 +153,143 @@ pac_alloc_retained_batched_size(size_t size) {
 	                                         : batched_size;
 }
 
+static size_t pac_decay_to_limit(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
+    pac_decay_stats_t *decay_stats, ecache_t *ecache, bool fully_decay,
+    size_t npages_limit, size_t npages_decay_max);
+
+static atomic_zu_t pac_active_dirty = ATOMIC_INIT(0);
+static atomic_zu_t pac_active_dirty_purge_threshold = ATOMIC_INIT(0);
+
+/*
+ * Purged on top of an allocation's own pages, so that the next allocations
+ * don't purge.
+ */
+#define PAC_ACTIVE_DIRTY_PURGE_SLACK ((size_t)64 << 20)
+/* Fewer dirty pages than this are not worth visiting every arena for. */
+#define PAC_ACTIVE_DIRTY_MIN_PURGE ((size_t)16 << 20)
+
+static void
+pac_active_dirty_add(size_t size) {
+	atomic_fetch_add_zu(&pac_active_dirty, size, ATOMIC_RELAXED);
+}
+
+void
+pac_active_dirty_sub(size_t size) {
+	atomic_fetch_sub_zu(&pac_active_dirty, size, ATOMIC_RELAXED);
+}
+
+size_t
+pac_active_dirty_purge_threshold_get(void) {
+	return atomic_load_zu(&pac_active_dirty_purge_threshold, ATOMIC_RELAXED);
+}
+
+void
+pac_active_dirty_purge_threshold_set(size_t threshold) {
+	atomic_store_zu(
+	    &pac_active_dirty_purge_threshold, threshold, ATOMIC_RELAXED);
+}
+
+/*
+ * Purges up to npages_max dirty pages of pac, oldest first. If another thread
+ * is purging pac, waits for it to finish if wait, and otherwise skips pac.
+ */
+static size_t
+pac_purge_dirty(tsdn_t *tsdn, pac_t *pac, size_t npages_max, bool wait) {
+	decay_t *decay = &pac->decay_dirty;
+	ecache_t *ecache = &pac->ecache_dirty;
+	malloc_mutex_lock(tsdn, &decay->mtx);
+	spin_t spin = SPIN_INITIALIZER;
+	while (wait && decay->purging) {
+		malloc_mutex_unlock(tsdn, &decay->mtx);
+		spin_adaptive(&spin);
+		malloc_mutex_lock(tsdn, &decay->mtx);
+	}
+	size_t ndirty = ecache_npages_get(ecache);
+	size_t npurge = ndirty < npages_max ? ndirty : npages_max;
+	size_t npurged = pac_decay_to_limit(tsdn, pac, decay,
+	    &pac->stats->decay_dirty, ecache, /* fully_decay */ true,
+	    ndirty - npurge, npurge);
+	malloc_mutex_unlock(tsdn, &decay->mtx);
+	return npurged < npages_max ? npurged : npages_max;
+}
+
+/*
+ * Purges up to npages_max dirty pages of the automatic arenas other than pac's,
+ * like pac_purge_dirty. Manual arenas are skipped, since they can be destroyed
+ * meanwhile. The arenas are visited in a per-thread order, so that parallel
+ * purges spread over them: an odd stride visits every index below a power of
+ * two once.
+ */
+static size_t
+pac_purge_dirty_others(
+    tsdn_t *tsdn, pac_t *pac, size_t npages_max, bool wait) {
+	unsigned narenas = manual_arena_base;
+	unsigned mask = pow2_ceil_u32(narenas) - 1;
+	uint64_t hash = (uint64_t)(uintptr_t)tsdn * 0x9e3779b97f4a7c15ULL;
+	unsigned stride = (unsigned)(hash >> 32) | 1;
+	unsigned ind = (unsigned)(hash >> 16) & mask;
+	size_t   npurged = 0;
+	for (unsigned i = 0; i <= mask && npurged < npages_max;
+	    i++, ind = (ind + stride) & mask) {
+		if (ind >= narenas) {
+			continue;
+		}
+		arena_t *arena = arena_get(tsdn, ind, false);
+		if (arena != NULL && &arena->pa_shard.pac != pac) {
+			npurged += pac_purge_dirty(tsdn, &arena->pa_shard.pac,
+			    npages_max - npurged, wait);
+		}
+	}
+	return npurged;
+}
+
+/*
+ * Counts size bytes that are about to become active, before they do, so that
+ * parallel allocations see each other. If that takes the active and dirty bytes
+ * above the purge threshold, purges dirty pages for this allocation's own pages
+ * first, so that parallel allocations purge in parallel: from pac, whose dirty
+ * pages could not serve this allocation, then from the other arenas. Arenas
+ * that another thread is purging are only waited for if the others don't have
+ * enough.
+ */
+static void
+pac_active_dirty_reserve(tsdn_t *tsdn, pac_t *pac, size_t size) {
+	size_t active_dirty = atomic_fetch_add_zu(&pac_active_dirty, size,
+	    ATOMIC_RELAXED) + size;
+	size_t threshold = pac_active_dirty_purge_threshold_get();
+	if (threshold == 0 || active_dirty <= threshold) {
+		return;
+	}
+	size_t dirty_bytes = eset_dirty_npages_global_get() << LG_PAGE;
+	if (dirty_bytes < PAC_ACTIVE_DIRTY_MIN_PURGE) {
+		return;
+	}
+
+	size_t purge_bytes = size + PAC_ACTIVE_DIRTY_PURGE_SLACK;
+	if (purge_bytes > active_dirty - threshold) {
+		purge_bytes = active_dirty - threshold;
+	}
+	if (purge_bytes > dirty_bytes) {
+		purge_bytes = dirty_bytes;
+	}
+	size_t npurge = PAGE_CEILING(purge_bytes) >> LG_PAGE;
+	npurge -= pac_purge_dirty(tsdn, pac, npurge, /* wait */ false);
+	if (npurge > 0) {
+		npurge -= pac_purge_dirty_others(
+		    tsdn, pac, npurge, /* wait */ false);
+	}
+	/* Extent hooks called by a purge can allocate, and would wait for it. */
+	if (npurge == 0
+	    || (!tsdn_null(tsdn)
+	        && tsd_reentrancy_level_get(tsdn_tsd(tsdn)) > 0)) {
+		return;
+	}
+	npurge -= pac_purge_dirty(tsdn, pac, npurge, /* wait */ true);
+	if (npurge > 0) {
+		pac_purge_dirty_others(tsdn, pac, npurge, /* wait */ true);
+	}
+}
+
 static edata_t *
 pac_alloc_real(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, size_t size,
     size_t alignment, bool zero, bool guarded) {
@@ -191,6 +329,11 @@ pac_alloc_real(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, size_t size,
 	if (edata == NULL) {
 		edata = ecache_alloc(tsdn, pac, ehooks, &pac->ecache_dirty,
 		    NULL, size, alignment, zero, guarded);
+	}
+
+	/* The pages taken from here on are not counted as active or dirty yet. */
+	if (edata == NULL) {
+		pac_active_dirty_reserve(tsdn, pac, size);
 	}
 
 	if (edata == NULL && pac_may_have_muzzy(pac)) {
@@ -240,6 +383,8 @@ pac_alloc_real(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, size_t size,
 				pac_record_grown(tsdn, pac, ehooks, edata);
 				edata = NULL;
 			} else {
+				/* Counted before the trail can be purged. */
+				pac_active_dirty_add(batched_size - size);
 				pac_ecache_dalloc(tsdn, pac, ehooks, trail);
 			}
 		}
@@ -256,6 +401,10 @@ pac_alloc_real(tsdn_t *tsdn, pac_t *pac, ehooks_t *ehooks, size_t size,
 		if (edata != NULL) {
 			newly_mapped_size = size;
 		}
+	}
+
+	if (edata == NULL) {
+		pac_active_dirty_sub(size);
 	}
 
 	if (config_stats && newly_mapped_size != 0) {
@@ -352,6 +501,7 @@ pac_expand(tsdn_t *tsdn, pac_t *pac, edata_t *edata, size_t old_size,
 		trail = ecache_alloc(tsdn, pac, ehooks, &pac->ecache_dirty,
 		    edata, expand_amount, PAGE, zero, /* guarded */ false);
 		if (trail == NULL) {
+			pac_active_dirty_reserve(tsdn, pac, expand_amount);
 			trail = ecache_alloc(tsdn, pac, ehooks,
 			    &pac->ecache_muzzy, edata, expand_amount,
 			    PAGE, zero, /* guarded */ false);
@@ -363,6 +513,7 @@ pac_expand(tsdn_t *tsdn, pac_t *pac, edata_t *edata, size_t old_size,
 			mapped_add = expand_amount;
 		}
 		if (trail == NULL) {
+			pac_active_dirty_sub(expand_amount);
 			return true;
 		}
 	}
@@ -378,6 +529,7 @@ pac_expand(tsdn_t *tsdn, pac_t *pac, edata_t *edata, size_t old_size,
 			    &pac->ecache_pinned, trail);
 		} else {
 			extent_dalloc_wrapper(tsdn, pac, ehooks, trail);
+			pac_active_dirty_sub(expand_amount);
 		}
 		return true;
 	}
@@ -671,6 +823,10 @@ pac_decay_stashed(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
 		default:
 			not_reached();
 		}
+		if (ecache->state == extent_state_dirty) {
+			eset_dirty_npages_global_sub(npages);
+			pac_active_dirty_sub(size);
+		}
 	}
 
 	if (config_stats) {
@@ -696,7 +852,7 @@ pac_decay_stashed(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
  * stashed), otherwise unbounded new pages could be added to extents during the
  * current decay run, so that the purging thread never finishes.
  */
-static void
+static size_t
 pac_decay_to_limit(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
     pac_decay_stats_t *decay_stats, ecache_t *ecache, bool fully_decay,
     size_t npages_limit, size_t npages_decay_max) {
@@ -704,15 +860,27 @@ pac_decay_to_limit(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
 	    tsdn_witness_tsdp_get(tsdn), WITNESS_RANK_CORE, 1);
 
 	if (decay->purging || npages_decay_max == 0) {
-		return;
+		return 0;
 	}
 	decay->purging = true;
 	malloc_mutex_unlock(tsdn, &decay->mtx);
 
+	/*
+	 * Stashed dirty pages stay in the global dirty count until they are
+	 * released. Counted up front, since stashing removes them one by one.
+	 */
+	bool dirty = ecache->state == extent_state_dirty;
+	if (dirty) {
+		eset_dirty_npages_global_add(npages_decay_max);
+	}
 	edata_list_inactive_t decay_extents;
 	edata_list_inactive_init(&decay_extents);
 	size_t npurge = pac_stash_decayed(
 	    tsdn, pac, ecache, npages_limit, npages_decay_max, &decay_extents);
+	if (dirty) {
+		eset_dirty_npages_global_add(npurge);
+		eset_dirty_npages_global_sub(npages_decay_max);
+	}
 	if (npurge != 0) {
 		size_t npurged = pac_decay_stashed(tsdn, pac, decay,
 		    decay_stats, ecache, fully_decay, &decay_extents);
@@ -721,6 +889,7 @@ pac_decay_to_limit(tsdn_t *tsdn, pac_t *pac, decay_t *decay,
 
 	malloc_mutex_lock(tsdn, &decay->mtx);
 	decay->purging = false;
+	return npurge;
 }
 
 void

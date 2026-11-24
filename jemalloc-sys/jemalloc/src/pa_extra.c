@@ -74,6 +74,9 @@ pa_shard_postfork_child(tsdn_t *tsdn, pa_shard_t *shard) {
 	sec_postfork_child(tsdn, &shard->pac.sec);
 	malloc_mutex_postfork_child(tsdn, &shard->pac.decay_dirty.mtx);
 	malloc_mutex_postfork_child(tsdn, &shard->pac.decay_muzzy.mtx);
+	/* A purge running at the fork has no thread left here to finish it. */
+	shard->pac.decay_dirty.purging = false;
+	shard->pac.decay_muzzy.purging = false;
 	if (shard->ever_used_hpa) {
 		hpa_shard_postfork_child(tsdn, &shard->hpa);
 	}
